@@ -23,6 +23,7 @@ from pathlib import Path
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables.DefaultTable import DefaultTable
 
 RELEASES = {
     "OpenMonoKinky-1.001.zip": (
@@ -52,6 +53,11 @@ WEIGHTS = ("Thin", "ExtraLight", "Light", "", "Medium", "SemiBold", "Bold", "Ext
 EXISTING = ("Regular", "Italic", "Bold", "BoldItalic")
 DONOR_STYLES = ('Regular', 'SemiCondensed', 'Condensed', 'ExtraCondensed', 'UltraCondensed')
 
+SHIPPED_ICONS = {
+    0xE0B0, 0xE0B2, 0xE0B4, 0xE0B6, 0xE0C0, 0xE0C2, 0xE0C8, 0xE0CA,
+    0xE0CC, 0xE0D2, 0xE0D4, 0xE0D6, 0xE0D7, *range(0xEE00, 0xEE06), 0xF089,
+}
+SHIPPED_POWER_SYMBOLS = {0x23FB, 0x23FC, 0x23FD, 0x23FE, 0x2B58}
 SAMPLES = {0xE0B0, 0xF09B, 0xF0004, 0xEA60, 0xF303}
 VERTICAL = {
     "hhea": ("ascent", "descent", "lineGap", "caretSlopeRise", "caretSlopeRun", "caretOffset"),
@@ -78,8 +84,50 @@ def unpack(work):
         with zipfile.ZipFile(path) as archive:
             archive.extractall(work)
 
+def scaled_outline(source, name, x_scale, y_scale, x_offset=0):
+    pen = TTGlyphPen(source.getGlyphSet())
+    source.getGlyphSet()[name].draw(TransformPen(pen, (x_scale, 0, 0, y_scale, x_offset, 0)))
+    glyph = pen.glyph()
+    require(not glyph.isComposite(), f"Unexpected composite outline: {name}")
+    glyph.recalcBounds(source["glyf"])
+    return glyph, glyph.xMin
+
+
+def terminal_mappings(font, official, base_map, cell, order):
+    gsub = font["GSUB"].table
+    indices = next(record.Feature.LookupListIndex for record in gsub.FeatureList.FeatureRecord
+                   if record.FeatureTag == "NWID")
+    narrow = {
+        old: new
+        for index in indices
+        for subtable in gsub.LookupList.Lookup[index].SubTable
+        for old, new in subtable.mapping.items()
+    }
+    shipped = official.getBestCmap()
+    mappings = {}
+    for cp, old in base_map.items():
+        advance = font["hmtx"][old][0]
+        if advance <= cell:
+            continue
+        alternate = narrow.get(old)
+        if alternate is not None and cp not in SHIPPED_POWER_SYMBOLS:
+            require(font["hmtx"][alternate][0] == cell, f"Invalid NWID advance U+{cp:X}")
+            mappings[cp] = alternate
+            continue
+        source, name = (official, shipped[cp]) if cp in shipped else (font, old)
+        scale = cell / source["hmtx"][name][0]
+        glyph, bearing = scaled_outline(source, name, scale, 1)
+        name = f"terminal{cp:06X}"
+        order.append(name)
+        font["glyf"][name] = glyph
+        font["hmtx"][name] = (cell, bearing)
+        mappings[cp] = name
+    return mappings
+
+
 def merge(original, donor, official, destination, family):
     with TTFont(original, recalcBBoxes=True, recalcTimestamp=False) as font, TTFont(donor) as icons:
+        original_gsub = font.getTableData("GSUB")
         base_map = font.getBestCmap().copy()
         donor_map = icons.getBestCmap()
         codepoints = sorted(donor_map.keys() - base_map.keys())
@@ -102,10 +150,18 @@ def merge(original, donor, official, destination, family):
             font["hmtx"][name] = (width, bearing)
         with TTFont(official) as extras:
             official_map = extras.getBestCmap()
+            terminal = terminal_mappings(font, extras, base_map, cell, order)
+            for cp in SHIPPED_ICONS:
+                require(cp in additions, f"Missing expected patcher icon U+{cp:X}")
+                source_name = official_map[cp]
+                scale = cell / extras["hmtx"][source_name][0]
+                glyph, bearing = scaled_outline(extras, source_name, scale, 1)
+                name = additions[cp]
+                font["glyf"][name] = glyph
+                font["hmtx"][name] = (cell, bearing)
             extra_points = sorted(official_map.keys() - base_map.keys() - additions.keys())
             require(len(extra_points) == 43, f"Unexpected supplemental coverage: {official.name}")
             require(extras["head"].unitsPerEm == font["head"].unitsPerEm, "Official font UPM differs")
-            glyph_set = extras.getGlyphSet()
             for cp in extra_points:
                 source_name = official_map[cp]
                 width, bearing = extras["hmtx"][source_name]
@@ -113,11 +169,11 @@ def merge(original, donor, official, destination, family):
                 require(width == 600 and glyph.numberOfContours > 0,
                         f"Unexpected official icon metrics: U+{cp:X}")
                 if cell != width:
-                    pen = TTGlyphPen(None)
-                    glyph_set[source_name].draw(TransformPen(pen, (cell / width, 0, 0, 1, 0, 0)))
-                    glyph = pen.glyph()
-                    glyph.recalcBounds(font["glyf"])
-                    bearing = glyph.xMin
+                    scale = cell / width
+                    # Legacy computing tiles must retain their full height.
+                    is_tile = cp >= 0x1CD00
+                    glyph, bearing = scaled_outline(extras, source_name, scale,
+                                                      1 if is_tile else scale)
                 name = f"nerd{cp:06X}"
                 additions[cp] = name
                 order.append(name)
@@ -126,7 +182,7 @@ def merge(original, donor, official, destination, family):
         font.setGlyphOrder(order)
         for table in font["cmap"].tables:
             if table.isUnicode() and table.format in (4, 12):
-                table.cmap.update({cp: name for cp, name in additions.items()
+                table.cmap.update({cp: name for cp, name in (additions | terminal).items()
                                    if table.format == 12 or cp < 0xFFFF})
         prefix, display_name, base_name = FAMILIES[family]
         for record in font["name"].names:
@@ -140,6 +196,9 @@ def merge(original, donor, official, destination, family):
             else:
                 continue
             record.string = value.encode(record.getEncoding())
+        # Only cmap and glyph data change; retain the original GSUB bytes.
+        font["GSUB"] = DefaultTable("GSUB")
+        font["GSUB"].data = original_gsub
         font.save(destination)
     return sorted(additions)
 
@@ -165,6 +224,7 @@ def verify(original, result, codepoints):
         for gid, name in enumerate(order):
             require(base["hmtx"][name] == final["hmtx"][final_order[gid]], f"Metrics differ: {name}")
             require(glyph_signature(base, name) == glyph_signature(final, final_order[gid]), f"Outline differs: {name}")
+        cell = base["hmtx"][old_map[0x30]][0]
         for old, new in zip(base["cmap"].tables, final["cmap"].tables, strict=True):
             require((old.format, old.platformID, old.platEncID) ==
                     (new.format, new.platformID, new.platEncID), "cmap subtable changed")
@@ -172,8 +232,13 @@ def verify(original, result, codepoints):
                 require(old.uvsDict == new.uvsDict, "Variation selectors differ")
             else:
                 require(all(base.getGlyphID(name) == final.getGlyphID(new.cmap[cp])
-                            for cp, name in old.cmap.items()), "Original cmap mapping differs")
-        cell = base["hmtx"][old_map[0x30]][0]
+                            for cp, name in old.cmap.items()
+                            if base["hmtx"][name][0] <= cell), "Original single-cell cmap mapping differs")
+        require(all(final["hmtx"][name][0] <= cell for name in new_map.values()),
+                f"{result.name} contains a double-width encoded glyph")
+        require(all(final["hmtx"][new_map[cp]][0] == cell
+                    for cp, name in old_map.items() if base["hmtx"][name][0] > cell),
+                f"{result.name} has a terminal substitute with an incorrect advance")
         for cp in codepoints:
             name = new_map[cp]
             require(final["hmtx"][name][0] == cell, f"U+{cp:X} is not one cell")
@@ -276,8 +341,9 @@ def build_family(family, work, output, official_root, fontforge, jobs, reuse):
     shutil.copyfile(official_root / "NERD-FONTS.md", stage / "NERD-FONTS.md")
     (stage / "BUILD-NOTES.txt").write_text(
         "The included NERD-FONTS.md documents the original OpenMono Nerd release and its icon licenses.\n"
-        "This build imports Nerd Fonts Patcher v3.5.1 icons at each cell width. It scales the supplemental\n"
-        "OpenMono Nerd outlines horizontally for narrower faces and preserves the four shipped faces.\n",
+        "This build uses one-cell terminal forms and retains the four shipped OpenMono Nerd faces.\n"
+        "It imports the shipped outlines for selected icons and scales supplemental symbols uniformly,\n"
+        "with horizontal-only scaling for legacy computing tiles.\n",
         encoding="utf-8",
     )
     for suffix in ("ttf", "woff2"):
