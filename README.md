@@ -376,6 +376,13 @@ masters.
 Punch, Anomaly's type editor for monospace fonts, drives the build. It adds the
 names, the ligature rules, the four optional letters and the WOFF2 files.
 
+After exporting fonts, apply the small-size `6` correction and run its checks:
+
+```sh
+uv run scripts/fix-six.py fonts
+uv run tests/test_six.py
+```
+
 | Path | What it is |
 |-|-|
 | [`fonts/`](fonts/) | The compiled fonts, TTF and WOFF2 |

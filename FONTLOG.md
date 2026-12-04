@@ -222,6 +222,15 @@ OpenMono Kinky has the same features as OpenMono, without `cv01` to `cv04`.
 
 ## Version history
 
+### Unreleased
+
+- Cap the upper terminal of `6` at the cap height in every TTF and WOFF2
+  style. FreeType's autohinter otherwise places the pointed overshoot one
+  pixel above the other digits at small sizes (issue #15). Spacing, the
+  baseline and all other glyphs are unchanged. `scripts/fix-six.py` applies
+  the correction to compiled fonts; `tests/test_six.py` checks the outline
+  and the 12 px and 18 px FreeType raster rows.
+
 ### 1.001 (2026-11)
 
 - The OpenCode logo at U+10C0DE, in every style of OpenMono, OpenMono Nerd
